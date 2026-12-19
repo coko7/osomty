@@ -31,7 +31,7 @@ Inspired by [mapscii](https://github.com/rastapasta/mapscii) (`telnet mapscii.me
 
 - Map data from OpenStreetMap: vector tiles from [OpenFreeMap](https://openfreemap.org), no API key needed
 - Smooth zoom from the whole world (zoom 0) to street level (zoom 19.5), centred on the mouse cursor
-- Points of interest (shops, restaurants, cafés, bars, museums, pharmacies, …) with a symbol and colour per category, from zoom 15
+- Points of interest (shops, restaurants, cafés, bars, museums, pharmacies, …) with a symbol and colour per category, from zoom 15. The most important ones fade in first
 - Street names from zoom 15.5, house numbers from zoom 18
 - Filter points of interest by category
 - Nearby places panel listing named places on screen, nearest first

@@ -12,7 +12,7 @@ use ratatui::style::{Color, Modifier, Style};
 
 pub use category::Category;
 pub use flight::Flight;
-use labels::{Candidate, LabelKind, POI_PRIO, collect_labels, place_labels};
+use labels::{Candidate, LabelKind, POI_PRIO, collect_labels, place_labels, poi_color};
 pub use view::{MAX_VIEW_ZOOM, MIN_ZOOM, View, to_world};
 
 use crate::canvas::{Canvas, Clip};
@@ -174,13 +174,14 @@ pub fn draw(
                 if filter.is_some_and(|c| c != category) {
                     continue;
                 }
-                if zoom >= 15.0 {
+                let rank = f.props.rank.unwrap_or(99).min(999);
+                if let Some(color) = poi_color(category, rank, zoom, filter.is_some()) {
                     cands.push(Candidate {
-                        prio: POI_PRIO + f.props.rank.unwrap_or(99).min(999),
+                        prio: POI_PRIO + rank,
                         x,
                         y,
                         kind: LabelKind::Marker(category.symbol(), name.clone()),
-                        style: Style::new().fg(category.color()),
+                        style: Style::new().fg(color),
                     });
                 }
                 pois.push(Poi {

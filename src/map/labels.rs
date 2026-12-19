@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use ratatui::style::{Color, Style, Stylize};
 
-use super::{Placed, point_of};
+use super::{Category, Placed, point_of};
 use crate::canvas::{Canvas, Clip, clip_segment};
 use crate::mvt::{Feature, GeomType};
 
@@ -23,6 +23,28 @@ pub struct Candidate {
     pub y: f64,
     pub kind: LabelKind,
     pub style: Style,
+}
+
+/// Colour of a place label, or `None` while it is hidden. Important places (low rank) come
+/// first, and each one fades in, so that zooming in does not light up the whole screen at once.
+pub fn poi_color(category: Category, rank: i64, zoom: f64, filtered: bool) -> Option<Color> {
+    // Ranks up to 8 start at zoom 15, up to 32 at zoom 16, and up to 512 at zoom 17, where there
+    // is room for all. A filter leaves few places, so they all start together.
+    let delay = if filtered {
+        0.0
+    } else {
+        (1.0 + (rank.max(1) as f64 / 8.0).log(4.0).max(0.0)).log2()
+    };
+    let shown = zoom - 15.0 - delay;
+    if shown < 0.0 {
+        return None;
+    }
+    let light = (0.5 + shown).min(1.0);
+    let Color::Rgb(r, g, b) = category.color() else {
+        return Some(category.color());
+    };
+    let dim = |c: u8| (c as f64 * light) as u8;
+    Some(Color::Rgb(dim(r), dim(g), dim(b)))
 }
 
 pub fn collect_labels(p: &Placed, clip: &Clip, zoom: f64, out: &mut Vec<Candidate>) {
@@ -141,6 +163,21 @@ fn line_anchor(p: &Placed, f: &Feature, ext: u32, clip: &Clip) -> Option<(f64, f
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn places_appear_gradually() {
+        let red = |rank, zoom, filtered| match poi_color(Category::Food, rank, zoom, filtered) {
+            Some(Color::Rgb(r, ..)) => r,
+            _ => 0,
+        };
+        assert_eq!(red(1, 14.9, false), 0);
+        assert!(0 < red(1, 15.0, false) && red(1, 15.0, false) < red(1, 15.4, false));
+        assert_eq!(red(1, 16.0, false), 255);
+        // Less important places wait, unless a filter asks for them.
+        assert_eq!(red(200, 16.0, false), 0);
+        assert_eq!(red(200, 16.0, true), 255);
+        assert_eq!(red(999, 18.5, false), 255);
+    }
 
     #[test]
     fn line_label_sits_on_the_visible_part() {
