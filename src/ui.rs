@@ -158,7 +158,9 @@ fn render_search(f: &mut Frame, app: &App, area: Rect) {
         s.results.len() as u16
     };
     let height = (rows + 4).min(area.height);
-    let popup = Rect::new(area.x + (area.width - width) / 2, area.y + 1, width, height);
+    // In a 1-row window the popup would start below the screen.
+    let popup = Rect::new(area.x + (area.width - width) / 2, area.y + 1, width, height)
+        .intersection(f.area());
     f.render_widget(Clear, popup);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)

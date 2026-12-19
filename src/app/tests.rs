@@ -132,6 +132,28 @@ fn enter_does_not_repeat_a_running_search() {
 }
 
 #[test]
+fn popups_survive_tiny_windows() {
+    let place = Place {
+        name: "Paris".into(),
+        kind: "city".into(),
+        lat: 48.85,
+        lon: 2.35,
+        zoom: 11.0,
+    };
+    for (w, h) in [1, 3, 5, 80]
+        .into_iter()
+        .flat_map(|w| (1..=16).map(move |h| (w, h)))
+    {
+        let mut app = app_with_shops(&[]);
+        app.focus = Focus::Search;
+        draw(&mut app, (w, h), 0);
+        app.search.results = vec![place.clone(); 10];
+        app.show_help = true;
+        draw(&mut app, (w, h), 0);
+    }
+}
+
+#[test]
 fn help_fits_a_standard_terminal() {
     let mut app = app_with_shops(&[]);
     app.show_help = true;

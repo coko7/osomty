@@ -16,6 +16,8 @@ const TILEJSON_URL: &str = "https://tiles.openfreemap.org/planet";
 /// A dense city tile takes about 8 MB. Keep this well above the number of tiles on screen
 /// (about 28 on a 640x180 terminal), or visible tiles get evicted and reloaded forever.
 const MEMORY_TILES: usize = 48;
+/// Largest tile accepted, packed or unpacked. Central Paris is about 1 MB unpacked.
+const MAX_TILE_BYTES: u64 = 32 << 20;
 const RETRY_AFTER: Duration = Duration::from_secs(15);
 pub const USER_AGENT: &str = concat!(
     "osomty/",
@@ -252,7 +254,7 @@ impl Fetcher {
             Ok(resp) => {
                 let mut buf = Vec::new();
                 resp.into_reader()
-                    .take(32 << 20)
+                    .take(MAX_TILE_BYTES)
                     .read_to_end(&mut buf)
                     .context("reading tile")?;
                 buf
@@ -310,8 +312,12 @@ fn gunzip(bytes: Vec<u8>) -> Result<Vec<u8>> {
     if bytes.starts_with(&[0x1f, 0x8b]) {
         let mut out = Vec::new();
         flate2::read::GzDecoder::new(&bytes[..])
+            .take(MAX_TILE_BYTES)
             .read_to_end(&mut out)
             .context("gunzip tile")?;
+        if out.len() as u64 == MAX_TILE_BYTES {
+            bail!("tile is too large");
+        }
         Ok(out)
     } else {
         Ok(bytes)
@@ -346,6 +352,20 @@ mod tests {
         assert!(tiles.poll(), "an expired failure must cause a redraw");
         tiles.request(&[id]);
         assert_eq!(tiles.loading(), 1);
+    }
+
+    #[test]
+    fn gunzip_refuses_huge_tiles() {
+        let pack = |size| {
+            let mut packed = Vec::new();
+            let zeros = std::io::repeat(0).take(size);
+            flate2::read::GzEncoder::new(zeros, flate2::Compression::fast())
+                .read_to_end(&mut packed)
+                .unwrap();
+            packed
+        };
+        assert_eq!(gunzip(pack(1000)).unwrap(), [0; 1000]);
+        assert!(gunzip(pack(MAX_TILE_BYTES + 1)).is_err());
     }
 
     #[test]
