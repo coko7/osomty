@@ -5,6 +5,7 @@ on:
     branches: [main, master]
   pull_request:
   workflow_dispatch:
+  workflow_call: # run by release.yml before building
 
 permissions:
   contents: read
