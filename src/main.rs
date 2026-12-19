@@ -170,6 +170,7 @@ impl App {
         self.search.status = format!("Searching for “{query}”…");
         self.search.results.clear();
         self.search.selected = 0;
+        self.search.auto_jump = false;
         self.search.pending = Some(rx);
         std::thread::spawn(move || {
             let _ = tx.send(search::search(&query).map_err(|e| format!("{e:#}")));
@@ -185,16 +186,21 @@ impl App {
             return false;
         };
         self.search.pending = None;
+        let auto_jump = std::mem::take(&mut self.search.auto_jump);
         match res {
             Ok(results) if results.is_empty() => self.search.status = "No results".into(),
             Ok(results) => {
                 self.search.status.clear();
                 self.search.results = results;
-                if std::mem::take(&mut self.search.auto_jump) {
+                if auto_jump {
                     self.jump_to_result();
                 }
             }
             Err(e) => self.search.status = format!("Search failed: {e}"),
+        }
+        if auto_jump && self.search.results.is_empty() {
+            // The command-line search runs with the box closed: open it to show the status.
+            self.focus = Focus::Search;
         }
         true
     }
@@ -212,12 +218,6 @@ impl App {
             label: label.to_owned(),
         });
         self.focus = Focus::Map;
-    }
-
-    fn selected_poi(&self) -> Option<&Poi> {
-        (self.focus == Focus::Panel)
-            .then(|| self.panel.selected().and_then(|i| self.pois.get(i)))
-            .flatten()
     }
 
     fn cycle_filter(&mut self, forward: bool) {
@@ -257,9 +257,10 @@ impl App {
         match key.code {
             KeyCode::Esc => self.focus = Focus::Map,
             KeyCode::Enter => {
-                if n > 0 && self.search.input.text == self.search.searched {
+                let same = self.search.input.text == self.search.searched;
+                if n > 0 && same {
                     self.jump_to_result();
-                } else {
+                } else if !same || self.search.pending.is_none() {
                     self.start_search();
                 }
             }
@@ -284,7 +285,8 @@ impl App {
             KeyCode::PageUp => self.panel.scroll_up_by(10),
             KeyCode::Home | KeyCode::Char('g') => self.panel.select_first(),
             KeyCode::Enter => {
-                if let Some(poi) = self.selected_poi().cloned() {
+                let selected = self.panel.selected().and_then(|i| self.pois.get(i));
+                if let Some(poi) = selected.cloned() {
                     self.fly_to(View {
                         x: poi.x,
                         y: poi.y,
@@ -323,7 +325,7 @@ impl App {
                 self.show_panel = true;
                 self.focus = Focus::Panel;
                 if self.panel.selected().is_none() {
-                    self.panel.select(Some(0));
+                    self.panel.select(Some(self.panel.offset()));
                 }
             }
             KeyCode::Char('f') => self.cycle_filter(true),
@@ -338,9 +340,13 @@ impl App {
         let pos = Position::new(m.column, m.row);
         if !self.map_area.contains(pos) {
             if self.show_panel {
+                let focused = self.focus == Focus::Panel;
+                let offset = self.panel.offset_mut();
                 match m.kind {
-                    MouseEventKind::ScrollDown => self.panel.scroll_down_by(3),
-                    MouseEventKind::ScrollUp => self.panel.scroll_up_by(3),
+                    MouseEventKind::ScrollDown if focused => self.panel.scroll_down_by(3),
+                    MouseEventKind::ScrollUp if focused => self.panel.scroll_up_by(3),
+                    MouseEventKind::ScrollDown => *offset += 3,
+                    MouseEventKind::ScrollUp => *offset = offset.saturating_sub(3),
                     _ => {}
                 }
             }
@@ -377,16 +383,12 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    let nums: Vec<f64> = args
-        .iter()
-        .filter_map(|a| a.trim_end_matches(',').parse().ok())
-        .collect();
-    if !args.is_empty() && nums.len() == args.len() && (2..=3).contains(&nums.len()) {
-        app.view = View::new(nums[0], nums[1], nums.get(2).copied().unwrap_or(16.0));
+    if let Some(view) = parse_view(&args) {
+        app.view = view;
     } else if !args.is_empty() {
         app.search.input.set(args.join(" "));
-        app.search.auto_jump = true;
         app.start_search();
+        app.search.auto_jump = true;
     }
 
     let mut terminal = ratatui::init();
@@ -395,6 +397,18 @@ fn main() -> Result<()> {
     let _ = execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
+}
+
+/// View for the arguments `LAT LON [ZOOM]`. Anything else is a place name.
+fn parse_view(args: &[String]) -> Option<View> {
+    let (coords, rest) = args.split_at_checked(2)?;
+    let zoom = match rest {
+        [] => 16.0,
+        [zoom] => zoom.parse().ok().filter(|z: &f64| z.is_finite())?,
+        _ => return None,
+    };
+    let (lat, lon) = search::parse_coords(&coords.join(" "))?;
+    Some(View::new(lat, lon, zoom))
 }
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
@@ -444,24 +458,21 @@ fn ui(f: &mut Frame, app: &mut App) {
         (main, None)
     };
     app.map_area = map_area;
+    if panel_area.is_none() && app.focus == Focus::Panel {
+        // No room for the panel: it must not swallow the map keys.
+        app.focus = Focus::Map;
+    }
 
-    let mut markers = Vec::new();
-    if let Some(m) = &app.marker {
-        markers.push(Marker {
-            x: m.x,
-            y: m.y,
-            label: m.label.clone(),
-        });
-    }
-    if let Some(p) = app.selected_poi() {
-        markers.push(Marker {
-            x: p.x,
-            y: p.y,
-            label: p.name.clone(),
-        });
-    }
+    let selected = app.panel.selected().filter(|_| app.focus == Focus::Panel);
     let mut canvas = Canvas::new(map_area.width, map_area.height);
-    app.pois = map::draw(&mut canvas, &app.view, &mut app.tiles, app.filter, &markers);
+    app.pois = map::draw(
+        &mut canvas,
+        &app.view,
+        &mut app.tiles,
+        app.filter,
+        app.marker.as_ref(),
+        selected,
+    );
     canvas.render(map_area, f.buffer_mut());
 
     if let Some(area) = panel_area {
@@ -523,7 +534,10 @@ fn render_panel(f: &mut Frame, app: &mut App, area: Rect) {
     if focused {
         f.render_stateful_widget(list, area, &mut app.panel);
     } else {
-        let mut state = ListState::default().with_offset(app.panel.offset());
+        let rows = area.height.saturating_sub(2) as usize;
+        let offset = app.panel.offset().min(app.pois.len().saturating_sub(rows));
+        *app.panel.offset_mut() = offset;
+        let mut state = ListState::default().with_offset(offset);
         f.render_stateful_widget(list, area, &mut state);
     }
 }
@@ -655,11 +669,17 @@ fn render_help(f: &mut Frame, area: Rect) {
         Line::from("Shop & restaurant names appear from zoom 15.").dark_gray(),
         Line::raw(""),
     ];
-    for c in Category::ALL {
-        lines.push(Line::from(vec![
-            Span::styled(format!("{:>16}  ", c.symbol()), Style::new().fg(c.color())),
-            Span::raw(c.name()),
-        ]));
+    // Two per line, so that everything fits in an 80x24 terminal.
+    for pair in Category::ALL.chunks(2) {
+        let mut spans = vec![Span::raw(" ".repeat(15))];
+        for c in pair {
+            spans.push(Span::styled(
+                format!("{}  ", c.symbol()),
+                Style::new().fg(c.color()),
+            ));
+            spans.push(Span::raw(format!("{:<12}", c.name())));
+        }
+        lines.push(Line::from(spans));
     }
     let height = (lines.len() as u16 + 2).min(area.height);
     let width = 52.min(area.width);
@@ -684,8 +704,159 @@ fn render_help(f: &mut Frame, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mvt::{Feature, GeomType, Layer, Props, Tile};
+    use crate::tiles::TileId;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    /// App over one hand-made tile, without network. Each shop has a distance (in pixels,
+    /// right and down) from the map centre.
+    fn app_with_shops(shops: &[(&str, i32)]) -> App {
+        let shop = |&(name, px): &(&str, i32)| Feature {
+            kind: GeomType::Point,
+            geom: vec![vec![[2048 + px * 8; 2]]],
+            props: Props {
+                name: Some(name.into()),
+                class: Some("shop".into()),
+                ..Default::default()
+            },
+        };
+        let layer = Layer {
+            name: "poi".into(),
+            extent: 4096,
+            features: shops.iter().map(shop).collect(),
+        };
+        let id = TileId {
+            z: 14,
+            x: 8298,
+            y: 5636,
+        };
+        let mut app = App::new();
+        app.tiles = TileManager::with_tile(
+            id,
+            Tile {
+                layers: vec![layer],
+            },
+        );
+        app.view = View {
+            x: 8298.5 / 16384.0,
+            y: 5636.5 / 16384.0,
+            zoom: 15.0,
+        };
+        app
+    }
+
+    /// Draw one frame and return the text from column `from` on.
+    fn draw(app: &mut App, (w, h): (u16, u16), from: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| ui(f, app)).unwrap();
+        let buf = term.backend().buffer();
+        let line = |y| (from..w).map(move |x| buf[(x, y)].symbol()).collect();
+        (0..h).map(line).collect::<Vec<String>>().join("\n")
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn map_highlights_the_place_selected_in_the_panel() {
+        let mut app = app_with_shops(&[("Alpha", 0), ("Beta", 40)]);
+        press(&mut app, KeyCode::Tab);
+        assert!(draw(&mut app, (120, 40), 0).contains("◉ Alpha"));
+        app.pan(40.0, 40.0);
+        let screen = draw(&mut app, (120, 40), 0);
+        assert!(screen.contains("◉ Beta") && !screen.contains("◉ Alpha"));
+        // Going past the end keeps the last place highlighted.
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        assert!(draw(&mut app, (120, 40), 0).contains("◉ Alpha"));
+    }
+
+    #[test]
+    fn wheel_scrolls_the_panel_without_focus() {
+        let names: Vec<String> = (0..60).map(|i| format!("Shop{i:02}")).collect();
+        let shops: Vec<_> = names.iter().map(String::as_str).zip(0..).collect();
+        let mut app = app_with_shops(&shops);
+        app.show_panel = true;
+        let wheel = |app: &mut App, kind| {
+            app.handle_mouse(MouseEvent {
+                kind,
+                column: 100,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            });
+            draw(app, (120, 40), 120 - PANEL_WIDTH)
+        };
+        assert!(draw(&mut app, (120, 40), 120 - PANEL_WIDTH).contains("Shop00"));
+        let panel = wheel(&mut app, MouseEventKind::ScrollDown);
+        assert!(!panel.contains("Shop02") && panel.contains("Shop03"));
+        for _ in 0..30 {
+            wheel(&mut app, MouseEventKind::ScrollDown);
+        }
+        // Stops with a full page, and scrolls back at once.
+        assert_eq!(app.panel.offset(), 60 - 37);
+        wheel(&mut app, MouseEventKind::ScrollUp);
+        assert_eq!(app.panel.offset(), 60 - 37 - 3);
+    }
+
+    #[test]
+    fn hidden_panel_does_not_take_the_keys() {
+        let mut app = app_with_shops(&[("Alpha", 0)]);
+        press(&mut app, KeyCode::Tab);
+        draw(&mut app, (60, 24), 0);
+        assert!(app.focus == Focus::Map);
+    }
+
+    #[test]
+    fn failed_command_line_search_shows_why() {
+        let mut app = app_with_shops(&[]);
+        let (tx, rx) = channel();
+        app.search.pending = Some(rx);
+        app.search.auto_jump = true;
+        tx.send(Err("offline".into())).unwrap();
+        assert!(app.poll_search());
+        assert!(draw(&mut app, (120, 40), 0).contains("Search failed: offline"));
+        assert!(!app.search.auto_jump);
+    }
+
+    #[test]
+    fn enter_does_not_repeat_a_running_search() {
+        let mut app = app_with_shops(&[]);
+        app.focus = Focus::Search;
+        app.search.input.set("1 2".into()); // coordinates need no network
+        press(&mut app, KeyCode::Enter);
+        let (tx, rx) = channel();
+        app.search.pending = Some(rx);
+        press(&mut app, KeyCode::Enter);
+        assert!(tx.send(Ok(vec![])).is_ok(), "the search was replaced");
+        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Enter);
+        assert!(tx.send(Ok(vec![])).is_err(), "new text must search again");
+    }
+
+    #[test]
+    fn help_fits_a_standard_terminal() {
+        let mut app = app_with_shops(&[]);
+        app.show_help = true;
+        let screen = draw(&mut app, (80, 24), 0);
+        for c in Category::ALL {
+            assert!(screen.contains(c.name()), "{} is cut off", c.name());
+        }
+    }
+
+    #[test]
+    fn command_line_coordinates() {
+        let zoom = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            parse_view(&args).map(|v| v.zoom)
+        };
+        assert_eq!(zoom(&["48.8530,", "2.3499"]), Some(16.0));
+        assert_eq!(zoom(&["48.8530", "2.3499", "18"]), Some(18.0));
+        for place in [&["Paris"][..], &["-122.4", "37.8"], &["48", "2", "nan"]] {
+            assert_eq!(zoom(place), None, "{place:?}");
+        }
+    }
 
     /// Renders a few views to text. Needs network: `cargo test -- --ignored --nocapture`.
     #[test]

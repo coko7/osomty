@@ -147,17 +147,20 @@ impl Canvas {
         let row_end = ymax.min(clip.y1).ceil() as i64;
         let col_lo = clip.x0.ceil() as i64;
         let col_hi = clip.x1.ceil() as i64; // exclusive
-        let mut xs = Vec::new();
-        for y in row_start..row_end {
+        // Walk each edge once: city buildings have far too many to test them all on every row.
+        let mut rows = vec![Vec::new(); (row_end - row_start).max(0) as usize];
+        for (ax, ay, bx, by) in edges {
+            let lo = ((ay.min(by) - 0.5).ceil() as i64).max(row_start);
+            let hi = ((ay.max(by) - 0.5).ceil() as i64).min(row_end);
+            for y in lo..hi {
+                let sy = y as f64 + 0.5;
+                rows[(y - row_start) as usize].push(ax + (sy - ay) * (bx - ax) / (by - ay));
+            }
+        }
+        for (y, xs) in (row_start..).zip(&mut rows) {
             let sy = y as f64 + 0.5;
             if sy < clip.y0 || sy >= clip.y1 {
                 continue;
-            }
-            xs.clear();
-            for &(ax, ay, bx, by) in &edges {
-                if (sy >= ay && sy < by) || (sy >= by && sy < ay) {
-                    xs.push(ax + (sy - ay) * (bx - ax) / (by - ay));
-                }
             }
             xs.sort_unstable_by(f64::total_cmp);
             for pair in xs.as_chunks::<2>().0 {
@@ -253,7 +256,7 @@ impl Canvas {
 }
 
 /// Liang–Barsky segment clipping.
-fn clip_segment(a: (f64, f64), b: (f64, f64), c: &Clip) -> Option<((f64, f64), (f64, f64))> {
+pub fn clip_segment(a: (f64, f64), b: (f64, f64), c: &Clip) -> Option<((f64, f64), (f64, f64))> {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let (mut t0, mut t1) = (0.0f64, 1.0f64);
     for (p, q) in [
@@ -282,4 +285,28 @@ fn clip_segment(a: (f64, f64), b: (f64, f64), c: &Clip) -> Option<((f64, f64), (
         (a.0 + t0 * dx, a.1 + t0 * dy),
         (a.0 + t1 * dx, a.1 + t1 * dy),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fills_polygon_with_hole_inside_clip() {
+        let square = |a: f64, b: f64| vec![(a, a), (b, a), (b, b), (a, b), (a, a)];
+        let mut canvas = Canvas::new(6, 3);
+        let clip = Clip {
+            x1: 10.0,
+            ..canvas.bounds()
+        };
+        canvas.fill_polygon(&[square(1.0, 20.0), square(4.0, 8.0)], &clip, Color::Red);
+        for y in 0..12 {
+            for x in 0..12 {
+                let (idx, bit) = canvas.cell(x, y).unwrap();
+                let hole = (4..8).contains(&x) && (4..8).contains(&y);
+                let expected = x >= 1 && y >= 1 && x < 10 && !hole;
+                assert_eq!(canvas.fill[idx] & bit != 0, expected, "pixel {x},{y}");
+            }
+        }
+    }
 }

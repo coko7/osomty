@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -13,7 +13,9 @@ use crate::mvt::Tile;
 
 pub const MAX_ZOOM: u8 = 14;
 const TILEJSON_URL: &str = "https://tiles.openfreemap.org/planet";
-const MEMORY_TILES: usize = 160;
+/// A dense city tile takes about 8 MB. Keep this well above the number of tiles on screen
+/// (about 28 on a 640x180 terminal), or visible tiles get evicted and reloaded forever.
+const MEMORY_TILES: usize = 48;
 const RETRY_AFTER: Duration = Duration::from_secs(15);
 pub const USER_AGENT: &str = concat!(
     "osomty/",
@@ -86,12 +88,7 @@ impl TileManager {
         let mut q = lock.lock().unwrap();
         q.pending.clear();
         for id in wanted {
-            let skip = match self.slots.get(id) {
-                Some(Slot::Ready(..)) => true,
-                Some(Slot::Failed(at)) => at.elapsed() < RETRY_AFTER,
-                None => false,
-            };
-            if !skip && !q.in_flight.contains(id) {
+            if !self.slots.contains_key(id) && !q.in_flight.contains(id) {
                 q.pending.push_back(*id);
             }
         }
@@ -100,7 +97,11 @@ impl TileManager {
 
     /// Collect finished downloads. Returns true if anything changed.
     pub fn poll(&mut self) -> bool {
-        let mut changed = false;
+        // Forget old failures: the redraw this causes requests those tiles again.
+        let before = self.slots.len();
+        self.slots
+            .retain(|_, s| !matches!(s, Slot::Failed(at) if at.elapsed() >= RETRY_AFTER));
+        let mut changed = self.slots.len() != before;
         while let Ok((id, res)) = self.results.try_recv() {
             self.shared.0.lock().unwrap().in_flight.remove(&id);
             self.tick += 1;
@@ -189,10 +190,17 @@ impl Fetcher {
         if let Some(t) = cached.as_ref() {
             return Ok(t.clone());
         }
-        let saved = self.cache_dir.as_ref().map(|d| d.join("template.txt"));
-        let fetched = self
-            .agent
-            .get(TILEJSON_URL)
+        let saved = self
+            .cache_dir
+            .as_ref()
+            .and_then(|d| std::fs::read_to_string(d.join("template.txt")).ok())
+            .filter(|t| t.contains("{z}"));
+        let mut request = self.agent.get(TILEJSON_URL);
+        if saved.is_some() {
+            // The disk cache works without an answer: do not block it on a dead network.
+            request = request.timeout(Duration::from_secs(3));
+        }
+        let fetched = request
             .call()
             .map_err(anyhow::Error::from)
             .and_then(|r| Ok(r.into_json::<serde_json::Value>()?))
@@ -204,16 +212,16 @@ impl Fetcher {
             });
         let template = match fetched {
             Ok(t) => {
-                if let Some(path) = &saved {
-                    let _ = std::fs::create_dir_all(path.parent().unwrap());
-                    let _ = std::fs::write(path, &t);
+                if saved.as_ref() != Some(&t)
+                    && let Some(dir) = &self.cache_dir
+                    && write_atomic(&dir.join("template.txt"), t.as_bytes()).is_ok()
+                {
+                    remove_old_versions(&dir.join("tiles"), version(&t));
                 }
                 t
             }
             // Offline: fall back to the last known template so the disk cache still works.
-            Err(e) => saved
-                .and_then(|p| std::fs::read_to_string(p).ok())
-                .ok_or(e)?,
+            Err(e) => saved.ok_or(e)?,
         };
         *cached = Some(template.clone());
         Ok(template)
@@ -222,13 +230,8 @@ impl Fetcher {
     fn load(&self, id: TileId) -> Result<Tile> {
         let template = self.template()?;
         let disk = self.cache_dir.as_ref().map(|d| {
-            let version = template
-                .split("/{z}")
-                .next()
-                .and_then(|s| s.rsplit('/').next())
-                .unwrap_or("default");
             d.join("tiles")
-                .join(version)
+                .join(version(&template))
                 .join(format!("{}/{}/{}.pbf", id.z, id.x, id.y))
         });
 
@@ -259,10 +262,38 @@ impl Fetcher {
             Err(e) => bail!("tile {}/{}/{}: {e}", id.z, id.x, id.y),
         };
         if let Some(path) = &disk {
-            let _ = std::fs::create_dir_all(path.parent().unwrap());
-            let _ = std::fs::write(path, &bytes);
+            let _ = write_atomic(path, &bytes);
         }
         Tile::decode(&gunzip(bytes)?)
+    }
+}
+
+/// Map release named in a tile URL template.
+fn version(template: &str) -> &str {
+    template
+        .split("/{z}")
+        .next()
+        .and_then(|s| s.rsplit('/').next())
+        .unwrap_or("default")
+}
+
+/// Write through a temporary file, so a full disk or a kill never leaves a cut-off file behind.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let result = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Delete cached tiles of other map releases: nothing reads them any more.
+fn remove_old_versions(tiles: &Path, keep: &str) {
+    for entry in std::fs::read_dir(tiles).into_iter().flatten().flatten() {
+        if entry.file_name() != keep {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
     }
 }
 
@@ -284,5 +315,58 @@ fn gunzip(bytes: Vec<u8>) -> Result<Vec<u8>> {
         Ok(out)
     } else {
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+impl TileManager {
+    /// Manager holding one ready tile and no download workers.
+    pub fn with_tile(id: TileId, tile: Tile) -> Self {
+        let mut tiles = TileManager::new(0);
+        tiles.slots.insert(id, Slot::Ready(Arc::new(tile), 0));
+        tiles
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_tile_is_requested_again() {
+        let id = TileId { z: 1, x: 0, y: 0 };
+        let mut tiles = TileManager::new(0);
+        tiles.slots.insert(id, Slot::Failed(Instant::now()));
+        assert!(!tiles.poll());
+        tiles.request(&[id]);
+        assert_eq!(tiles.loading(), 0);
+
+        let old = Instant::now().checked_sub(RETRY_AFTER).unwrap();
+        tiles.slots.insert(id, Slot::Failed(old));
+        assert!(tiles.poll(), "an expired failure must cause a redraw");
+        tiles.request(&[id]);
+        assert_eq!(tiles.loading(), 1);
+    }
+
+    #[test]
+    fn cache_files() {
+        let dir = std::env::temp_dir().join(format!("osomty-test-{}", std::process::id()));
+        let names = |d: &Path| -> Vec<_> {
+            let entries = std::fs::read_dir(d).unwrap();
+            entries.map(|e| e.unwrap().file_name()).collect()
+        };
+        let template = "https://example.org/planet/new/{z}/{x}/{y}.pbf";
+        for v in ["old", version(template)] {
+            write_atomic(&dir.join(v).join("0.pbf"), b"tile").unwrap();
+        }
+        assert_eq!(std::fs::read(dir.join("new/0.pbf")).unwrap(), b"tile");
+        // A failed write (here: the target is a folder) leaves no temporary file.
+        assert!(write_atomic(&dir.join("new"), b"tile").is_err());
+        assert_eq!(names(&dir).len(), 2);
+
+        remove_old_versions(&dir, version(template));
+        assert_eq!(names(&dir), ["new"]);
+        assert_eq!(names(&dir.join("new")), ["0.pbf"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

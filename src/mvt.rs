@@ -128,7 +128,8 @@ fn decode_value(buf: &[u8]) -> Result<Value> {
     while !r.done() {
         let (field, wire) = r.key()?;
         v = match (field, wire) {
-            (1, 2) => Value::Str(String::from_utf8_lossy(r.bytes()?).into_owned()),
+            // Anyone can edit names: control characters must not reach the terminal.
+            (1, 2) => Value::Str(String::from_utf8_lossy(r.bytes()?).replace(char::is_control, "")),
             (2, 5) => Value::Float(f32::from_bits(r.fixed32()?) as f64),
             (3, 1) => Value::Float(f64::from_bits(r.fixed64()?)),
             (4, 0) | (5, 0) => Value::Int(r.varint()? as i64),
@@ -333,5 +334,46 @@ impl<'a> Reader<'a> {
             _ => bail!("unsupported wire type {wire}"),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Length-delimited protobuf field.
+    fn field(number: u8, bytes: &[u8]) -> Vec<u8> {
+        [&[number << 3 | 2, bytes.len() as u8], bytes].concat()
+    }
+
+    /// Feature with one tag (key 0, value 0).
+    fn feature(kind: u8, geometry: &[u8]) -> Vec<u8> {
+        let body = [field(2, &[0, 0]), vec![3 << 3, kind], field(4, geometry)].concat();
+        field(2, &body)
+    }
+
+    /// Geometry values are the examples of the vector tile specification, section 4.3.5.
+    #[test]
+    fn decodes_hand_made_tile() {
+        let layer = [
+            field(1, b"poi"),
+            feature(2, &[9, 4, 4, 18, 0, 16, 16, 0]),
+            feature(3, &[9, 6, 12, 18, 10, 12, 24, 44, 15]),
+            feature(1, &[9, 3, 4]),
+            field(3, b"name"),
+            field(4, &field(1, "Caf\u{9b}é\u{1b};Other".as_bytes())),
+        ]
+        .concat();
+        let bytes = field(3, &layer);
+        let tile = Tile::decode(&bytes).unwrap();
+        let layer = tile.layer("poi").unwrap();
+        assert_eq!(layer.extent, 4096);
+        let geom: Vec<_> = layer.features.iter().map(|f| f.geom[0].clone()).collect();
+        assert_eq!(geom[0], [[2, 2], [2, 10], [10, 10]]);
+        assert_eq!(geom[1], [[3, 6], [8, 12], [20, 34], [3, 6]]);
+        assert_eq!(geom[2], [[-2, 2]]);
+        assert_eq!(layer.features[0].props.name.as_deref(), Some("Café"));
+
+        assert!(Tile::decode(&bytes[..bytes.len() - 1]).is_err());
     }
 }
