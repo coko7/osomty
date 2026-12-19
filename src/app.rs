@@ -257,9 +257,7 @@ impl App {
             KeyCode::Up | KeyCode::BackTab if n > 0 => {
                 self.search.selected = (self.search.selected + n - 1) % n;
             }
-            _ => {
-                self.search.input.handle(key);
-            }
+            _ => self.search.input.handle(key),
         }
     }
 

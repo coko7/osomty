@@ -77,9 +77,11 @@ pub fn search(query: &str) -> Result<Vec<Place>> {
 fn zoom_for_bbox(bbox: &[String]) -> f64 {
     let v: Vec<f64> = bbox.iter().filter_map(|s| s.parse().ok()).collect();
     let [s, n, w, e] = v[..] else { return 16.0 };
-    let (x0, y0) = to_world(n, w);
-    let (x1, y1) = to_world(s, e);
-    let span = (x1 - x0).abs().max((y1 - y0).abs());
+    let (_, y0) = to_world(n, w);
+    let (_, y1) = to_world(s, e);
+    // A box from -180 to 180 is a place across the 180° line: only its height is useful.
+    let width = (e - w).rem_euclid(360.0) / 360.0;
+    let span = width.max((y1 - y0).abs());
     if span <= 0.0 {
         return 17.5;
     }
@@ -90,6 +92,15 @@ fn zoom_for_bbox(bbox: &[String]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoom_near_the_180_degree_line() {
+        let zoom = |w: &str, e: &str| zoom_for_bbox(&["-17", "-16.5", w, e].map(String::from));
+        let expected = zoom("10", "11");
+        assert!((zoom("179", "180") - expected).abs() < 1e-9);
+        assert!((zoom("179.5", "-179.5") - expected).abs() < 1e-9);
+        assert!(zoom("-180", "180") > expected);
+    }
 
     #[test]
     fn coordinates() {

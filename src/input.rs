@@ -20,8 +20,8 @@ impl LineInput {
         &self.text[..self.cursor]
     }
 
-    /// Apply an editing key. Returns false if the key is not an editing key.
-    pub fn handle(&mut self, key: KeyEvent) -> bool {
+    /// Apply an editing key. Other keys are ignored.
+    pub fn handle(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
@@ -49,9 +49,8 @@ impl LineInput {
                 self.text.insert(self.cursor, c);
                 self.cursor += c.len_utf8();
             }
-            _ => return false,
+            _ => {}
         }
-        true
     }
 
     /// Delete between the cursor and `pos`, leaving the cursor at the start of the range.
@@ -121,7 +120,8 @@ mod tests {
         i.handle(key(KeyCode::Backspace, KeyModifiers::CONTROL));
         i.handle(key(KeyCode::Backspace, KeyModifiers::ALT));
         assert_eq!(i.text, "");
-        assert!(i.handle(key(KeyCode::Char('w'), KeyModifiers::CONTROL)));
+        i.handle(key(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(i.text, "");
     }
 
     #[test]

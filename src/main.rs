@@ -37,6 +37,12 @@ fn main() -> Result<()> {
         app.search.auto_jump = true;
     }
 
+    // After a crash ratatui restores the terminal, but it does not know about the mouse mode.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(std::io::stdout(), DisableMouseCapture);
+        hook(info);
+    }));
     let mut terminal = ratatui::init();
     execute!(std::io::stdout(), EnableMouseCapture)?;
     let result = run(&mut terminal, &mut app);
