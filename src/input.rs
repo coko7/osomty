@@ -44,7 +44,8 @@ impl LineInput {
             KeyCode::Char('e') if ctrl => self.cursor = self.text.len(),
             KeyCode::Char('u') if ctrl => self.delete_to(0),
             KeyCode::Char('k') if ctrl => self.delete_to(self.text.len()),
-            KeyCode::Char(c) if !ctrl && !alt => {
+            // Windows reports AltGr (needed to type ł, @, …) as Ctrl+Alt.
+            KeyCode::Char(c) if ctrl == alt => {
                 self.text.insert(self.cursor, c);
                 self.cursor += c.len_utf8();
             }
@@ -139,5 +140,8 @@ mod tests {
         i.handle(key(KeyCode::Home, KeyModifiers::NONE));
         i.handle(key(KeyCode::Delete, KeyModifiers::NONE));
         assert_eq!(i.text, "ue des");
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        i.handle(key(KeyCode::Char('ł'), altgr));
+        assert_eq!(i.text, "łue des");
     }
 }

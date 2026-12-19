@@ -63,8 +63,9 @@ pub fn search(query: &str) -> Result<Vec<Place>> {
             let lon = h.lon.parse().ok()?;
             Some(Place {
                 zoom: zoom_for_bbox(&h.boundingbox),
-                name: h.display_name,
-                kind: h.kind.replace('_', " "),
+                // Anyone can edit these: control characters must not reach the terminal.
+                name: h.display_name.replace(char::is_control, ""),
+                kind: h.kind.replace('_', " ").replace(char::is_control, ""),
                 lat,
                 lon,
             })
@@ -84,4 +85,26 @@ fn zoom_for_bbox(bbox: &[String]) -> f64 {
     }
     // Aim for the box to cover ~200 braille pixels.
     (200.0 / (span * 256.0)).log2().clamp(2.0, 17.5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coordinates() {
+        assert_eq!(parse_coords("48.85, 2.35"), Some((48.85, 2.35)));
+        assert_eq!(parse_coords(" -33.9 151.2 "), Some((-33.9, 151.2)));
+        for bad in [
+            "",
+            "48.85",
+            "-122.4 37.8",
+            "0 181",
+            "nan nan",
+            "1 2 3",
+            "Paris 2",
+        ] {
+            assert_eq!(parse_coords(bad), None, "{bad:?}");
+        }
+    }
 }

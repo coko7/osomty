@@ -37,7 +37,7 @@ Inspired by [mapscii](https://github.com/rastapasta/mapscii) (`telnet mapscii.me
 - Nearby places panel listing named places on screen, nearest first
 - Place search with [Nominatim](https://nominatim.org), or jump to `lat, lon` coordinates. The map flies to the result, zooming out to travel and back in to arrive
 - Tiles download in the background, and a lower-zoom version is shown until the detailed one arrives
-- Downloaded tiles are cached on disk, so areas you've already seen work offline
+- Downloaded tiles are cached on disk, so areas you've already seen work offline until OpenFreeMap publishes a new map release
 
 ## Installation
 
@@ -122,7 +122,7 @@ osomty 48.8530 2.3499 18    # latitude longitude zoom
 
 - **Map tiles:** [OpenFreeMap](https://openfreemap.org) planet tiles, using the [OpenMapTiles](https://openmaptiles.org/schema/) schema. The most detailed tiles are at zoom 14, and higher zooms enlarge them.
 - **Search:** the public [Nominatim](https://nominatim.openstreetmap.org) instance. Each search is one request. Please follow its [usage policy](https://operations.osmfoundation.org/policies/nominatim/).
-- **Cache:** tiles are stored in your system cache directory (`~/.cache/osomty` on Linux, `~/Library/Caches/osomty` on macOS, `%LOCALAPPDATA%\osomty` on Windows). Each OpenFreeMap release gets its own folder, and old folders are not cleaned up automatically, so it is safe to delete them.
+- **Cache:** tiles are stored in your system cache directory (`~/.cache/osomty` on Linux, `~/Library/Caches/osomty` on macOS, `%LOCALAPPDATA%\osomty` on Windows). Each OpenFreeMap release gets its own folder. When a new release appears, the tiles of older ones are deleted.
 - **Proxy:** `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` are respected.
 
 ## Attribution

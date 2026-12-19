@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use ratatui::style::{Color, Modifier, Style, Stylize};
 
-use crate::canvas::{Canvas, Clip};
+use crate::canvas::{Canvas, Clip, clip_segment};
 use crate::mvt::{Feature, GeomType, Tile};
 use crate::tiles::{MAX_ZOOM, TileId, TileManager};
 
@@ -313,7 +313,7 @@ pub struct Poi {
     pub dist_px: f64,
 }
 
-/// A highlighted location (search result, selected POI).
+/// A highlighted location (search result or visited POI).
 pub struct Marker {
     pub x: f64,
     pub y: f64,
@@ -369,12 +369,14 @@ struct Candidate {
 }
 
 /// Render the map into `canvas`, request missing tiles, and return visible POIs (nearest first).
+/// `selected` is the index of the POI to highlight in that list; past the end means the last one.
 pub fn draw(
     canvas: &mut Canvas,
     view: &View,
     tiles: &mut TileManager,
     filter: Option<Category>,
-    markers: &[Marker],
+    marker: Option<&Marker>,
+    selected: Option<usize>,
 ) -> Vec<Poi> {
     let (w, h) = (canvas.width_px(), canvas.height_px());
     let screen = canvas.bounds();
@@ -444,7 +446,7 @@ pub fn draw(
     let mut pois = Vec::new();
     for p in placed.iter().filter(|p| p.exact) {
         let Some(clip) = p.clip(screen) else { continue };
-        collect_labels(p, &clip, zoom, filter, &mut cands);
+        collect_labels(p, &clip, zoom, &mut cands);
         if zoom >= 14.0 {
             for (f, ext) in p.features("poi") {
                 let (Some(name), Some(&pt)) = (&f.props.name, point_of(f)) else {
@@ -460,6 +462,15 @@ pub fn draw(
                 if filter.is_some_and(|c| c != category) {
                     continue;
                 }
+                if zoom >= 15.0 {
+                    cands.push(Candidate {
+                        prio: POI_PRIO + f.props.rank.unwrap_or(99).min(999),
+                        x,
+                        y,
+                        kind: LabelKind::Marker(category.symbol(), name.clone()),
+                        style: Style::new().fg(category.color()),
+                    });
+                }
                 pois.push(Poi {
                     name: name.clone(),
                     kind: subclass.replace('_', " "),
@@ -472,13 +483,21 @@ pub fn draw(
         }
     }
 
+    pois.sort_by(|a, b| a.dist_px.total_cmp(&b.dist_px));
+    pois.dedup_by(|a, b| a.name == b.name && (a.dist_px - b.dist_px).abs() < 1.0);
+
     let marker_style = Style::default()
         .fg(Color::Rgb(255, 60, 60))
         .add_modifier(Modifier::BOLD | Modifier::REVERSED);
-    for m in markers {
-        let (x, y) = view.screen_pos(m.x, m.y, w, h);
+    let selected = selected.and_then(|i| pois.get(i).or(pois.last()));
+    let highlighted = [
+        marker.map(|m| (m.x, m.y, &m.label)),
+        selected.map(|p| (p.x, p.y, &p.name)),
+    ];
+    for (wx, wy, label) in highlighted.into_iter().flatten() {
+        let (x, y) = view.screen_pos(wx, wy, w, h);
         if screen.contains(x, y) {
-            canvas.label_marker(x, y, '◉', &m.label, marker_style);
+            canvas.label_marker(x, y, '◉', label, marker_style);
         }
     }
 
@@ -501,8 +520,6 @@ pub fn draw(
         }
     }
 
-    pois.sort_by(|a, b| a.dist_px.total_cmp(&b.dist_px));
-    pois.dedup_by(|a, b| a.name == b.name && (a.dist_px - b.dist_px).abs() < 1.0);
     pois
 }
 
@@ -510,20 +527,13 @@ const POI_PRIO: i64 = 5_000;
 const ROAD_PRIO: i64 = 8_500;
 const HOUSE_PRIO: i64 = 9_500;
 
-fn collect_labels(
-    p: &Placed,
-    clip: &Clip,
-    zoom: f64,
-    filter: Option<Category>,
-    out: &mut Vec<Candidate>,
-) {
+fn collect_labels(p: &Placed, clip: &Clip, zoom: f64, out: &mut Vec<Candidate>) {
     let mut push = |f: &Feature, ext: u32, prio: i64, kind: LabelKind, style: Style| {
         let anchor = match f.kind {
-            GeomType::Point => point_of(f).copied(),
-            _ => line_anchor(f),
+            GeomType::Point => point_of(f).map(|&pt| p.project(ext, &[pt])[0]),
+            _ => line_anchor(p, f, ext, clip),
         };
-        let Some(pt) = anchor else { return };
-        let (x, y) = p.project(ext, &[pt])[0];
+        let Some((x, y)) = anchor else { return };
         if clip.contains(x, y) {
             out.push(Candidate {
                 prio,
@@ -560,26 +570,6 @@ fn collect_labels(
         if let Some(name) = &f.props.name {
             let style = Style::new().fg(Color::Rgb(110, 150, 220)).italic();
             push(f, ext, 4_500, LabelKind::Centered(name.clone()), style);
-        }
-    }
-
-    if zoom >= 15.0 {
-        for (f, ext) in p.features("poi") {
-            let Some(name) = &f.props.name else { continue };
-            let class = f.props.class.as_deref().unwrap_or("");
-            let category = Category::of(class, f.props.subclass.as_deref().unwrap_or(class));
-            if filter.is_some_and(|c| c != category) {
-                continue;
-            }
-            let prio = POI_PRIO + f.props.rank.unwrap_or(99).min(999);
-            let style = Style::new().fg(category.color());
-            push(
-                f,
-                ext,
-                prio,
-                LabelKind::Marker(category.symbol(), name.clone()),
-                style,
-            );
         }
     }
 
@@ -706,10 +696,29 @@ fn point_of(f: &Feature) -> Option<&[i32; 2]> {
     f.geom.first().and_then(|g| g.first())
 }
 
-/// Middle vertex of the longest part, used to anchor labels on lines/areas.
-fn line_anchor(f: &Feature) -> Option<[i32; 2]> {
-    let part = f.geom.iter().max_by_key(|g| g.len())?;
-    part.get(part.len() / 2).copied()
+/// Label anchor of a line: halfway along the visible stretch of the part that shows most.
+fn line_anchor(p: &Placed, f: &Feature, ext: u32, clip: &Clip) -> Option<(f64, f64)> {
+    let length = |(a, b): &((f64, f64), (f64, f64))| (b.0 - a.0).hypot(b.1 - a.1);
+    let visible = f.geom.iter().map(|part| {
+        let segments: Vec<_> = p
+            .project(ext, part)
+            .windows(2)
+            .filter_map(|w| clip_segment(w[0], w[1], clip))
+            .collect();
+        (segments.iter().map(length).sum::<f64>(), segments)
+    });
+    let (total, segments) = visible.max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let mut left = total / 2.0;
+    for s in &segments {
+        let len = length(s);
+        if left < len {
+            let (a, b) = s;
+            let t = left / len;
+            return Some((a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1)));
+        }
+        left -= len;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -764,6 +773,29 @@ mod tests {
         let views = fly(View::new(0.0, 179.0, 8.0), View::new(0.0, -179.0, 8.0));
         // Never passes over longitude 0 (x = 0.5).
         assert!(views.iter().all(|v| (v.x - 0.5).abs() > 0.4));
+    }
+
+    #[test]
+    fn line_label_sits_on_the_visible_part() {
+        let placed = Placed {
+            tile: Arc::default(),
+            z: 14,
+            ox: 0.0,
+            oy: 0.0,
+            size: 4096.0,
+            exact: true,
+        };
+        let street = |points: &[[i32; 2]]| Feature {
+            kind: GeomType::Line,
+            geom: vec![points.to_vec()],
+            props: Default::default(),
+        };
+        let clip = Canvas::new(50, 25).bounds(); // 100x100 pixels
+        // The middle vertex is far off screen; 80 pixels of the street are visible.
+        let long = street(&[[20, 50], [2000, 50], [4000, 50]]);
+        assert_eq!(line_anchor(&placed, &long, 4096, &clip), Some((60.0, 50.0)));
+        let hidden = street(&[[200, 50], [4000, 50]]);
+        assert_eq!(line_anchor(&placed, &hidden, 4096, &clip), None);
     }
 
     #[test]
